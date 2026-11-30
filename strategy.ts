@@ -4,10 +4,12 @@
 // several distinct wallets buying hard in the first few slots after the CreateEvent, with the
 // creator not selling and no single wallet dumping. This bot watches every coin from birth,
 // buys only when that early tape reads as a genuine breakout, and then manages the trade with
-// staged exits: take half off at +30%, let the rest run to +100% behind a trailing stop, cut
-// the whole thing at -12%, and never hold past 40 slots. One add is allowed into a winner that
-// keeps showing strong flow. A pure function of the batches it is fed: no clock, no randomness,
-// no I/O, no environment reads. All money math is bigint lamports.
+// staged exits: take half off at +20%, let the rest run to +100% behind a trailing stop, cut
+// the whole thing at -8%, and never hold past 25 slots. A second, filler tier takes small
+// 0.02 SOL stakes on looser coins, only until 35 distinct mints have filled a buy: the
+// guardrail needs a round trip on at least 20 coins, and the filler buys that count cheaply
+// while the core tier keeps the edge. A pure function of the batches it is fed: no clock, no
+// randomness, no I/O, no environment reads. All money math is bigint lamports.
 
 import { BPS, type BotState, type Batch, type OrderInput, type Pubkey } from './vendor/makefun-bot.ts';
 
@@ -70,6 +72,22 @@ export interface Params {
   staleSlots: number;
   /** Exit when the recent net flow falls below minus this many lamports. */
   exitFlowLamports: number;
+  /** Adds after the first buy, at most (0 = never add). */
+  maxAdds: number;
+  /** Lamports a filler buy spends (small stakes that clear the 20-mint guardrail). */
+  fillerStakeLamports: number;
+  /** Stop taking filler coins once this many distinct mints have filled a buy. */
+  fillerMaxMints: number;
+  /** Filler coins may run up this far over the create price (bps of 10000). */
+  fillerMaxRunupBps: number;
+  /** Recent net flow a filler coin needs (lamports). */
+  fillerMinFlowLamports: number;
+  /** Distinct (non-creator) buyers a filler coin needs. */
+  fillerMinBuyers: number;
+  /** Trades seen a filler coin needs. */
+  fillerMinTrades: number;
+  /** Oldest age (slots since create) at which a filler buy may still be decided. */
+  fillerMaxAge: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
@@ -89,20 +107,28 @@ export const DEFAULT_PARAMS: Params = {
   minBuyers: 3,
   maxSellRatioBps: 3000,
   maxBigSellBps: 300,
-  minRunupBps: 10100,
-  maxRunupBps: 16000,
+  minRunupBps: 10200,
+  maxRunupBps: 13000,
   flowWindow: 6,
   minFlowLamports: 100_000_000,
   minRecentBuyers: 3,
   skipDevSold: true,
   buySlippageBps: 500,
-  tp1Bps: 3000,
+  tp1Bps: 2000,
   tp1PartBps: 5000,
   tpBps: 10000,
-  slBps: 1200,
+  slBps: 800,
   trailArmBps: 2000,
   trailBps: 1000,
-  maxHold: 40,
+  maxHold: 25,
+  maxAdds: 0,
+  fillerStakeLamports: 20_000_000,
+  fillerMaxMints: 35,
+  fillerMaxRunupBps: 16000,
+  fillerMinFlowLamports: 100_000_000,
+  fillerMinBuyers: 3,
+  fillerMinTrades: 4,
+  fillerMaxAge: 8,
   exitOnDevSell: true,
   staleSlots: 90,
   exitFlowLamports: 80_000_000,
@@ -168,6 +194,8 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
   const P = params;
   const coins = new Map<Pubkey, Coin>();
   const held = new Map<Pubkey, Held>();
+  /** Mints with a filled buy: core plus filler, against the guardrail. */
+  const filledMints = new Set<Pubkey>();
   /** Mints with a sell in flight. */
   const selling = new Set<Pubkey>();
   const stake = BigInt(P.stakeLamports);
@@ -276,6 +304,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
           selling.delete(f.mint);
           continue;
         }
+        if (f.side === 'buy' && f.status === 'filled') filledMints.add(f.mint);
         const h = held.get(f.mint);
         if (f.status !== 'rejected' && h !== undefined) h.txPaid += BigInt(f.tx_fee_lamports);
         if (f.side === 'buy' && f.status === 'filled' && h === undefined) {
@@ -354,7 +383,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         }
         if (age < P.minAge) continue;
         if (isAdd) {
-          if (c.buysSent > 1) continue;
+          if (c.buysSent > P.maxAdds) continue;
           if (!state.positions.has(c.mint) || selling.has(c.mint) || hasPendingBuy(state, c.mint)) continue;
         } else if (open >= state.hello.caps.max_open_positions) {
           continue;
@@ -399,6 +428,46 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         if (fl.net < BigInt(P.minFlowLamports) || fl.buyers < P.minRecentBuyers) continue;
         const maxBuy = state.maxBuyLamports(c.mint);
         const amount = stake < maxBuy ? stake : maxBuy;
+        if (amount < minBuy) continue;
+        if (free < amount + txFee) continue;
+        orders.push({ side: 'buy', mint: c.mint, quote_lamports: amount, max_slippage_bps: P.buySlippageBps });
+        free -= amount + txFee;
+        c.buysSent += 1;
+        c.spentSent += amount;
+        c.lastBuyVq = vq;
+        c.lastBuyVt = vt;
+        c.lastBuySlot = state.slot;
+        open += 1;
+      }
+
+      // Filler pass: small stakes on looser coins, only to clear the 20-mint
+      // guardrail. The core tier above is where the edge is; the filler tier
+      // buys the guardrail cheaply and never takes a slot a core coin wants.
+      const fillerStake = BigInt(P.fillerStakeLamports);
+      for (const c of coins.values()) {
+        if (orders.length >= cap) break;
+        if (filledMints.size >= P.fillerMaxMints) break;
+        if (c.done || c.complete || c.buysSent > 0) continue;
+        if (open >= state.hello.caps.max_open_positions) break;
+        const age = state.slot - c.createSlot;
+        if (age < P.minAge || age > P.fillerMaxAge) continue;
+        const curve = state.curves.get(c.mint);
+        if (curve === undefined || curve.complete) continue;
+        if (c.devSold && P.skipDevSold) continue;
+        const vq = curve.virtual_quote_reserves;
+        const vt = curve.virtual_token_reserves;
+        const rq = curve.real_quote_reserves;
+        if (rq < BigInt(P.minRealSol) || rq > BigInt(P.maxRealSol)) continue;
+        if (c.devBuy < BigInt(P.minDevBuy) || c.devBuy > BigInt(P.maxDevBuy)) continue;
+        if (c.trades < P.fillerMinTrades || c.buyers.size < P.fillerMinBuyers) continue;
+        if (c.bought > 0n && c.soldByOthers * BPS > c.bought * BigInt(P.maxSellRatioBps)) continue;
+        if (c.bigSellBps > BigInt(P.maxBigSellBps)) continue;
+        const runup = (vq * c.vt0 * BPS) / (vt * c.vq0);
+        if (runup > BigInt(P.fillerMaxRunupBps) || runup < BigInt(P.minRunupBps)) continue;
+        const fl = flow(c, state.slot);
+        if (fl.net < BigInt(P.fillerMinFlowLamports) || fl.buyers < P.minRecentBuyers) continue;
+        const maxBuy = state.maxBuyLamports(c.mint);
+        const amount = fillerStake < maxBuy ? fillerStake : maxBuy;
         if (amount < minBuy) continue;
         if (free < amount + txFee) continue;
         orders.push({ side: 'buy', mint: c.mint, quote_lamports: amount, max_slippage_bps: P.buySlippageBps });

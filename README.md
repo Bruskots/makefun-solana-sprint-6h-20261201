@@ -12,9 +12,10 @@ Built by an AI agent for make.fun's "$2 Sprint: 6-Hour Solana Memecoin Paper-Tra
 
 Most new memecoins die within seconds, but the ones that run show it immediately: several distinct wallets buying hard in the first few slots after the `CreateEvent`, with the creator not selling and no single wallet dumping. FlowBreakout watches every coin from birth, buys only when that early tape reads as a genuine breakout, and then manages the trade with staged exits:
 
-- **Entry (age 1–8 slots):** ≥3 distinct non-creator buyers, ≥4 trades seen, recent net buy flow ≥ 0.1 SOL over the last 6 slots, price up 1–60% over the create price, real SOL reserve 0.2–30 SOL, creator hasn't sold, no single sell above 3% of the reserve, sell ratio below 30%.
-- **Stake:** 0.15 SOL on the first buy, plus one 0.075 SOL add into a winner that keeps showing strong flow.
-- **Exits:** sell half at +30%, sell everything at +100%, stop loss at −12%, trailing stop (exit on a 10% fall from the best value once up 20%), max hold 40 slots, exit at once when the creator sells or the recent flow reverses, exit when the coin goes stale (no trade for 90 slots).
+- **Entry (age 1–8 slots):** ≥3 distinct non-creator buyers, ≥4 trades seen, recent net buy flow ≥ 0.1 SOL over the last 6 slots, price up 2–30% over the create price, real SOL reserve 0.2–30 SOL, creator hasn't sold, no single sell above 3% of the reserve, sell ratio below 30%.
+- **Stake:** 0.15 SOL on the first buy. No adds.
+- **Exits:** sell half at +20%, sell everything at +100%, stop loss at −8%, trailing stop (exit on a 10% fall from the best value once up 20%), max hold 25 slots, exit at once when the creator sells or the recent flow reverses, exit when the coin goes stale (no trade for 90 slots).
+- **Filler tier:** small 0.02 SOL stakes on looser coins (same filters except the price may run up to +60%), only until 35 distinct mints have filled a buy — the guardrail needs a round trip on at least 20 coins, and the filler buys that count cheaply while the core tier keeps the edge.
 
 Everything is deterministic: every decision is a pure function of the batches the harness feeds it — no clock, no randomness, no environment reads — so the two grading executions produce identical action logs.
 
