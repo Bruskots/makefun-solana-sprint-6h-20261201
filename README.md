@@ -22,7 +22,7 @@ Everything is deterministic: every decision is a pure function of the batches th
 ## Layout
 
 - `main.ts` — entrypoint, run by the grader as `node /bot/main.ts`.
-- `strategy.ts` — the FlowBreakout strategy (entry filter, adds, staged exits).
+- `strategy.ts` — the FlowBreakout strategy (entry filter, two-tier entries, staged exits).
 - `vendor/makefun-bot.ts` — the kit's protocol shim, byte-identical to the kit's `sdk/ts/makefun-bot.ts`.
 
 ## Grade locally
